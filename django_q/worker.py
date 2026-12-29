@@ -3,6 +3,7 @@ import traceback
 from multiprocessing import Value
 from multiprocessing.process import current_process
 from multiprocessing.queues import Queue
+from multiprocessing.reduction import ForkingPickler
 
 from django import core
 from django.apps.registry import apps
@@ -106,7 +107,8 @@ def worker(
         except (Exception, TimeoutException) as e:
             if isinstance(e, TimeoutException):
                 timeout_error = True
-            result = (f"{e} : {traceback.format_exc()}", False)
+            message = as_text(e, str, limit=None)
+            result = (f"{message} : {traceback.format_exc()}", False)
             if error_reporter:
                 error_reporter.report()
             if task.get("sync", False):
@@ -119,6 +121,7 @@ def worker(
             task["success"] = result[1]
             task["stopped"] = timezone.now()
             post_execute_in_worker.send(sender="django_q", func=f, task=task)
+            make_picklable(task)
             result_queue.put(task)
             if timeout_error:
                 # force destroy process due to timeout
@@ -133,6 +136,48 @@ def worker(
                 timer.value = -2  # Recycled
                 break
     logger.info(_("%(proc_name)s stopped doing work") % {"proc_name": proc_name})
+
+
+def make_picklable(task: dict):
+    """
+    Replaces the parts of a finished task that can't be sent to the monitor.
+
+    The result queue pickles in a background thread, where an error only drops the task: it
+    would never be saved or acknowledged, and run again after every `retry` seconds.
+    """
+    if not pickle_error(task):
+        return
+    # these could be pickled when the task was queued, but the task may have changed them
+    if pickle_error(task["func"]):
+        task["func"] = as_text(task["func"], get_func_repr)
+    task["args"] = tuple(as_text(v) if pickle_error(v) else v for v in task["args"])
+    task["kwargs"] = {
+        k: as_text(v) if pickle_error(v) else v for k, v in task["kwargs"].items()
+    }
+    error = pickle_error(task["result"])
+    if error:
+        task["result"] = f"The task ran, but its result can't be saved: {error}"
+        task["success"] = False
+        # the function has finished, another attempt would only repeat its side effects
+        task["ack_failure"] = True
+
+
+def pickle_error(value) -> str:
+    try:
+        # some objects can be pickled, but not loaded, which would stop the monitor
+        ForkingPickler.loads(ForkingPickler.dumps(value))
+    except Exception as e:
+        return f"{type(e).__name__}: {as_text(e, str)}"
+    return ""
+
+
+def as_text(value, to_text=repr, limit=250) -> str:
+    """The default limit fits the `func` column of a saved task."""
+    try:
+        return to_text(value)[:limit]
+    except Exception:
+        # for example a model whose __str__ returns None
+        return object.__repr__(value)[:limit]
 
 
 def rss_check():

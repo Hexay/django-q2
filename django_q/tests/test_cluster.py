@@ -38,7 +38,7 @@ from django_q.tasks import (
     result,
     result_group,
 )
-from django_q.tests.tasks import TaskError, multiply
+from django_q.tests.tasks import Mail, OddMail, TaskError, multiply
 from django_q.utils import add_months, add_years
 from django_q.worker import worker
 
@@ -957,6 +957,101 @@ def test_acknowledge_failure_override():
     assert broker.acknowledgements.get("test_fail_ack_id") == 1
     assert broker.acknowledgements.get("test_fail_no_ack_id") is None
     assert broker.acknowledgements.get("test_success_ack_id") == 1
+
+
+def run_and_monitor(func, *args, **options):
+    """Sends a task through a worker and the monitor, and returns the saved task and the acknowledgements"""
+    acknowledged = []
+
+    class AckMockBroker(Broker):
+        def acknowledge(self, task_id):
+            acknowledged.append(task_id)
+
+    tag = uuid()
+    task = {
+        "id": tag[1],
+        "name": tag[0],
+        "ack_id": "test_ack_id",
+        "func": func,
+        "args": args,
+        "kwargs": {},
+        "started": timezone.now(),
+        **options,
+    }
+    task_queue = Queue()
+    result_queue = Queue()
+    task_queue.put(task)
+    task_queue.put("STOP")
+    worker(task_queue, result_queue, Value("f", -1))
+    result_queue.put("STOP")
+    monitor(result_queue, AckMockBroker(list_key="key"))
+    return Task.objects.filter(id=tag[1]).first(), acknowledged
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("name", ["return_generator", "return_unloadable"])
+def test_unpicklable_result(name):
+    task, acknowledged = run_and_monitor(f"django_q.tests.tasks.{name}")
+    assert task.success is False
+    assert "its result can't be saved: TypeError" in task.result
+    # the function has finished, it should not run again
+    assert acknowledged == ["test_ack_id"]
+
+
+@pytest.mark.django_db
+def test_task_changes_its_arguments():
+    task, acknowledged = run_and_monitor(Mail().send)
+    assert task.success is True
+    assert task.result == 1
+    assert "Mail.send" in task.func
+    assert acknowledged == ["test_ack_id"]
+
+    task, acknowledged = run_and_monitor("django_q.tests.tasks.send_mail", Mail())
+    assert task.success is True
+    assert task.result == "sent"
+    assert "Mail object" in task.args[0]
+    assert acknowledged == ["test_ack_id"]
+
+    # an error in the function is still reported as such, and tried again
+    task, acknowledged = run_and_monitor(
+        "django_q.tests.tasks.send_mail", Mail(), kwargs={"fail": True}
+    )
+    assert task.success is False
+    assert "this is an exception!" in task.result
+    assert acknowledged == []
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("text", [None, "x" * 1000])
+def test_changed_arguments_with_odd_repr(text):
+    send_mail = "django_q.tests.tasks.send_mail"
+    for func, args, kwargs in [
+        (send_mail, [OddMail(text)], {}),
+        (send_mail, [], {"mail": OddMail(text)}),
+        (OddMail(text).send, [], {}),
+    ]:
+        task, acknowledged = run_and_monitor(func, *args, kwargs=kwargs)
+        assert task.success is True
+        assert all(len(v) <= 250 for v in [task.func, *task.args])
+        assert all(len(v) <= 250 for v in task.kwargs.values())
+        assert acknowledged == ["test_ack_id"]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("name", ["return_no_text", "return_no_text_error"])
+def test_unpicklable_result_without_text(name):
+    task, acknowledged = run_and_monitor(f"django_q.tests.tasks.{name}")
+    assert task.success is False
+    assert "its result can't be saved" in task.result
+    assert acknowledged == ["test_ack_id"]
+
+
+@pytest.mark.django_db
+def test_exception_without_text():
+    task, acknowledged = run_and_monitor("django_q.tests.tasks.raise_no_text_error")
+    assert task.success is False
+    assert "NoTextError" in task.result
+    assert acknowledged == []
 
 
 class TestSignals:
